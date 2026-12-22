@@ -21,7 +21,7 @@ path = "src/main.rs"
 ```
 
 - `src/main.rs` is only 7 lines of code: it parses CLI flags (`Cli::parse()`) and calls `sys_tui::run(cli)`.
-- All real modules (`app`, `cli`, `collector`, `format`, `gpu`, `history`, `snapshot`, `terminal`, `ui`) live inside the library crate `sys_tui` (`src/lib.rs`).
+- All real modules (`app`, `cli`, `collector`, `format`, `gpu`, `history`, `power`, `snapshot`, `terminal`, `ui`) live inside the library crate `sys_tui` (`src/lib.rs`).
 
 **Java / TS comparison**:
 Think of `src/lib.rs` like your `index.ts` barrel file or core application package, and `src/main.rs` like a tiny `@SpringBootApplication` `main()` method. In Rust, integration tests under `tests/` and external benchmarks can only import types from a `[lib]` target — keeping `main.rs` thin makes the entire app importable and testable.
@@ -43,7 +43,7 @@ If you remember only **one** Rust rule from this project, look at the method sig
    ```rust
    pub fn apply_snapshot(&mut self, snapshot: SystemSnapshot)
    ```
-   - Takes `&mut self` to push new points into `cpu_history`, `mem_history`, and `gpu_history`.
+   - Takes `&mut self` to push new points into `cpu_history`, `mem_history`, `gpu_history`, and `power_history`.
    - Takes `snapshot: SystemSnapshot` **by value** (consuming ownership and storing `self.snapshot = snapshot` in O(1) pointer moves — zero heap cloning).
 
 3. **Rendering the TUI only reads state** (`src/ui.rs`):
@@ -200,7 +200,32 @@ Why this works so cleanly:
 
 ---
 
-## 8. Three Small Exercises to Try Yourself
+## 8. Threads, `Arc<Mutex<T>>`, and a Second `Drop` (`src/power.rs`)
+
+Under `sudo` on macOS, `systui` keeps a `powermetrics` child process running and reads its output on a background thread. It is the only place in the project where two threads share data, which makes it a compact tour of Rust's concurrency rules.
+
+```rust
+pub struct PowerProbe {
+    child: Child,
+    latest: Arc<Mutex<LatestReading>>, // Option<(Instant, PowerMetrics)>
+}
+
+let latest = Arc::new(Mutex::new(None));
+let slot = Arc::clone(&latest);
+thread::spawn(move || read_powermetrics_stream(stdout, &slot));
+```
+
+- **`Arc<T>`** ("atomically reference-counted") is shared ownership: `Arc::clone` copies a pointer and bumps a counter, and the value is freed when the last clone is dropped. Neither the probe nor the thread "owns" the slot more than the other, which is exactly the situation plain ownership cannot express.
+- **`Mutex<T>` wraps the data, not a code block.** In Java you write `synchronized (lock) { ... }` and must remember which lock guards which field. In Rust the only way to reach the `Option` inside is `latest.lock()`, which returns a guard; the lock is released when the guard goes out of scope. Forgetting to lock is a compile error, not a race.
+- **`move ||`** transfers `stdout` and `slot` into the closure, because the thread may outlive the function that spawned it. The compiler rejects the closure if it merely borrowed them.
+- **Why not a channel?** `std::sync::mpsc` is usually the first thing to reach for, but a channel is a queue. The dashboard only ever wants the newest reading, and while it is paused nobody would be receiving. A slot that the writer overwrites has the right shape.
+- **`Drop` again.** `impl Drop for PowerProbe` kills and reaps the child, the same RAII idea as `TerminalGuard` in section 3, applied to a process instead of terminal modes.
+
+The tests at the bottom of the file show how to test this without root or macOS: `PowerProbe::spawn` accepts any `Command`, so the tests hand it `sh -c "echo 'CPU Power: 180 mW'; ..."` and exercise the real pipe, thread, and mutex. The parser itself (`apply_powermetrics_line`) is a pure function tested against a pasted sample, like the `nvidia-smi` and `ioreg` parsers in `src/gpu.rs`.
+
+---
+
+## 9. Three Small Exercises to Try Yourself
 
 Once you have read through `src/`, try these three self-contained exercises (15–25 minutes each) to practice writing Rust and interacting with the borrow checker.
 
@@ -211,6 +236,7 @@ Each one has a close relative already in the codebase that you can read as a wor
 | add UI state and a key binding | Pause / resume (`p` / `Space`) | `App::paused`, `AppAction::PauseToggled`, the `!app.paused` check in `run_interactive_tui` |
 | add a field to the snapshot and show it everywhere | Load average | `LoadAverage` in `src/snapshot.rs`, then follow it into `collector.rs`, `format.rs`, `ui.rs` |
 | collect, rank, and tabulate a list | Top processes | `rank_top_processes` in `src/collector.rs`, `render_process_table` in `src/ui.rs` |
+| chart a quantity with no fixed ceiling | Chip power sparkline (root on macOS) | `App::power_history`, `render_power_panel` in `src/ui.rs` |
 
 ### Exercise 1: Add a Help Overlay (`?`)
 - **Goal**: Pressing `?` shows a centered box listing every key binding on top of the dashboard; pressing `?` or `Esc` closes it (so `Esc` must only quit when the overlay is closed).

@@ -1,4 +1,5 @@
-//! Stateful hardware metrics collector wrapping `sysinfo`, `/proc/diskstats`, and [`GpuProbe`].
+//! Stateful hardware metrics collector wrapping `sysinfo`, `/proc/diskstats`, [`GpuProbe`],
+//! and (as root on macOS) [`PowerProbe`].
 //!
 //! ### Why is `Collector` a struct with `&mut self` instead of static functions?
 //! CPU % (global and per-process), Network RX/TX rates, and Disk Read/Write rates are all **delta metrics**:
@@ -16,11 +17,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
-    ProcessesToUpdate, RefreshKind, System,
+    ProcessesToUpdate, RefreshKind, System, UpdateKind,
 };
 
 use crate::format::calc_percentage;
 use crate::gpu::GpuProbe;
+use crate::power::PowerProbe;
 use crate::snapshot::{
     CpuMetrics, DiskMetrics, HostSummary, InterfaceMetrics, LoadAverage, MemoryMetrics,
     MountMetrics, NetworkMetrics, ProcessMetrics, ProcessSummary, SystemSnapshot,
@@ -37,6 +39,10 @@ pub const TOP_PROCESS_LIMIT: usize = 20;
 /// syscalls), and a ranking that reshuffles four times a second is unreadable anyway.
 /// Slightly under a second so that a 1000ms tick arriving a hair early still refreshes.
 const PROCESS_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
+
+/// Longest that [`Collector::warm_up`] waits for the first `powermetrics` reading, which
+/// normally arrives after one second.
+const POWER_FIRST_SAMPLE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Cached host attributes that do not change while the OS is running.
 #[derive(Debug, Clone)]
@@ -56,6 +62,10 @@ pub struct Collector {
     disks: Disks,
     networks: Networks,
     gpu_probe: GpuProbe,
+    /// Running `powermetrics` child; `None` unless we are root on macOS.
+    power_probe: Option<PowerProbe>,
+    /// Whether `systui` itself runs as root (`sudo systui`).
+    is_root: bool,
     host_static: StaticHostInfo,
     last_sample_at: Instant,
     /// Previous cumulative `(read_bytes, write_bytes)` from Linux `/proc/diskstats`.
@@ -75,6 +85,7 @@ impl Collector {
 
         let mut sys = System::new_with_specifics(refresh_kind)
             .context("failed to initialize sysinfo::System")?;
+        let is_root = running_as_root(&mut sys);
         // Per-process CPU % is a delta too, so take the baseline reading now.
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::everything())
@@ -82,6 +93,12 @@ impl Collector {
         let networks = Networks::new_with_refreshed_list()
             .context("failed to initialize sysinfo::Networks")?;
         let gpu_probe = GpuProbe::detect();
+        // `powermetrics` exists only on macOS and refuses to run for anyone but root.
+        let power_probe = if cfg!(target_os = "macos") && is_root {
+            PowerProbe::start()
+        } else {
+            None
+        };
 
         let raw_os_name = System::name().unwrap_or_else(|_| std::env::consts::OS.to_string());
         let os_name = if raw_os_name.eq_ignore_ascii_case("darwin") {
@@ -115,6 +132,8 @@ impl Collector {
             disks,
             networks,
             gpu_probe,
+            power_probe,
+            is_root,
             host_static,
             last_sample_at: Instant::now(),
             prev_proc_disk_io,
@@ -123,12 +142,24 @@ impl Collector {
         })
     }
 
-    /// Convenience helper for `--once` CLI mode: sleeps `warmup` after baseline initialization
-    /// so CPU %, Network B/s, and Disk Read/Write B/s reflect real live activity.
+    /// Convenience helper for `--once` CLI mode: warms up after baseline initialization so
+    /// CPU %, Network B/s, and Disk Read/Write B/s reflect real live activity.
     pub fn collect_once_with_warmup(warmup: Duration) -> Result<SystemSnapshot> {
         let mut collector = Self::new()?;
-        thread::sleep(warmup);
+        collector.warm_up(warmup);
         Ok(collector.collect())
+    }
+
+    /// Sleeps `min_delay` so the next [`Collector::collect`] has a real interval to compute
+    /// rates over, then, if `powermetrics` is running, waits for its first reading too.
+    ///
+    /// Unprivileged runs only ever sleep `min_delay`. Under `sudo` on macOS the first power
+    /// reading takes about a second, so startup is that much slower.
+    pub fn warm_up(&mut self, min_delay: Duration) {
+        thread::sleep(min_delay);
+        if let Some(probe) = &mut self.power_probe {
+            probe.wait_for_first_sample(POWER_FIRST_SAMPLE_TIMEOUT.saturating_sub(min_delay));
+        }
     }
 
     /// Refreshes all OS counters and returns a new immutable [`SystemSnapshot`].
@@ -186,6 +217,9 @@ impl Collector {
             .refresh_specifics(true, DiskRefreshKind::everything());
         let disks = self.build_disk_metrics(elapsed_secs);
 
+        // 6. Power, clock speeds & thermal pressure (latest `powermetrics` reading; root only)
+        let power = self.power_probe.as_ref().and_then(PowerProbe::sample);
+
         let host = HostSummary {
             hostname: self.host_static.hostname.clone(),
             os_name: self.host_static.os_name.clone(),
@@ -211,6 +245,7 @@ impl Collector {
             network,
             disks,
             processes,
+            power,
         }
     }
 
@@ -248,8 +283,9 @@ impl Collector {
 
         // macOS hands back zeroes for processes this user may not inspect. A live process
         // always has some resident memory there, so zero memory means "withheld". (On Linux
-        // zero is a legitimate reading: kernel threads own no user memory.)
-        let unreadable_count = if cfg!(target_os = "macos") {
+        // zero is a legitimate reading: kernel threads own no user memory.) Root may inspect
+        // everything, so a zero it sees is a real one, such as a zombie awaiting its parent.
+        let unreadable_count = if cfg!(target_os = "macos") && !self.is_root {
             all.iter().filter(|p| p.memory_bytes == 0).count()
         } else {
             0
@@ -425,6 +461,23 @@ impl Collector {
             mounts,
         }
     }
+}
+
+/// Whether this process has root privileges, judged by its effective user ID (the one
+/// `sudo` changes).
+fn running_as_root(sys: &mut System) -> bool {
+    let Ok(own_pid) = sysinfo::get_current_pid() else {
+        return false;
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[own_pid]),
+        false,
+        ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
+    );
+    sys.process(own_pid)
+        .and_then(|process| process.effective_user_id())
+        // `Uid` is a thin wrapper that dereferences to the platform's numeric user ID.
+        .is_some_and(|uid| **uid == 0)
 }
 
 /// Which per-process fields to refresh each tick: just CPU and memory.

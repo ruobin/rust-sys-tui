@@ -25,6 +25,17 @@ Built both as a practical daily SSH/local dashboard and as **readable Rust study
 
 The layout adapts to the terminal: narrow windows drop secondary columns and header details instead of clipping them, short windows hide the process tables first, and anything under 70x18 gets a resize hint.
 
+### Extra With `sudo` on macOS
+
+Everything above works as a normal user. Running as root (`sudo ./target/release/systui`) adds what macOS reserves for it:
+
+- **Power, Clock Speed & Thermal** (Apple Silicon, via `powermetrics`): estimated power draw of the chip and of its CPU, GPU, and Neural Engine parts with a rolling sparkline and peak, the average frequency and active share of each CPU cluster (efficiency / performance) and of the GPU, and the system's thermal pressure level (`Nominal`, `Moderate`, `Heavy`, ...).
+  - Readings are averaged over one second, so startup waits about a second for the first one.
+  - The power figures are Apple's estimates for the chip only: the display, SSD, and radios are not included.
+- **Every process** in the Top Processes tables, including system daemons such as `WindowServer`.
+
+`systui` starts `/usr/bin/powermetrics` as a child process and stops it on exit. Without root (and on Linux) none of this runs and the power row is simply absent.
+
 ---
 
 ## Quickstart
@@ -46,6 +57,12 @@ cargo run -- --once --json
 
 # 5. Run unit tests (parsers, formatters, ring buffer, headless Ratatui UI rendering)
 cargo test
+
+# 6. macOS only: add power draw, clock speeds, thermal pressure, and all users' processes.
+#    Build first, then run the binary as root (`sudo cargo run` would leave root-owned
+#    files in target/ and break later builds).
+cargo build --release
+sudo ./target/release/systui
 ```
 
 ---
@@ -55,7 +72,7 @@ cargo test
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | *(none)* | — | Starts the interactive full-screen terminal dashboard |
-| `--once` | `false` | Samples baseline + 250ms delta, prints a plain-text report (including the top 5 processes by CPU and by memory) to stdout, and exits |
+| `--once` | `false` | Samples baseline + 250ms delta, prints a plain-text report (including the top 5 processes by CPU and by memory, and the power reading under `sudo` on macOS) to stdout, and exits |
 | `--json` | `false` | Outputs the hardware snapshot as pretty-printed JSON, with the top 20 processes of each ranking (works with `--once`) |
 | `--interval-ms <MS>` | `1000` | Interactive refresh interval in milliseconds (clamped to `250..=10000`) |
 | `--help` / `--version` | — | Prints generated CLI help or package version |
@@ -109,10 +126,11 @@ If you are coming from **Java / Spring Boot** or **TypeScript**, read the codeba
 3. [`src/history.rs`](./src/history.rs) — `RingHistory` wrapping `VecDeque<u64>`. Shows explicit mutation (`&mut self`) vs read-only borrowing (`&self`).
 4. [`src/gpu.rs`](./src/gpu.rs) — Enums carrying state (`GpuProbe`), JSON parsing with `serde`, CSV parsing, and subprocess timeouts using OS threads.
 5. [`src/collector.rs`](./src/collector.rs) — Stateful delta metrics using monotonic `Instant`, `/proc/diskstats` parsing on Linux, and `IOKit` via `sysinfo` on macOS.
-6. [`src/app.rs`](./src/app.rs) — UI state container and keyboard event reducer (`App::handle_key`).
-7. [`src/terminal.rs`](./src/terminal.rs) — `TerminalGuard` implementing `Drop` (Rust's compiler-enforced `try-with-resources`) plus a panic hook.
-8. [`src/ui.rs`](./src/ui.rs) — Pure immediate-mode `ratatui` layout rendering (`fn render(frame: &mut Frame, app: &App)`) and headless UI tests with `TestBackend`.
-9. [`src/cli.rs`](./src/cli.rs), [`src/lib.rs`](./src/lib.rs), [`src/main.rs`](./src/main.rs) — `clap` derive CLI flags and the main event loop wiring everything together.
+6. [`src/power.rs`](./src/power.rs) — A long-running child process (`powermetrics`) read by a background thread: `Arc<Mutex<_>>` shared state and cleanup via `Drop`.
+7. [`src/app.rs`](./src/app.rs) — UI state container and keyboard event reducer (`App::handle_key`).
+8. [`src/terminal.rs`](./src/terminal.rs) — `TerminalGuard` implementing `Drop` (Rust's compiler-enforced `try-with-resources`) plus a panic hook.
+9. [`src/ui.rs`](./src/ui.rs) — Pure immediate-mode `ratatui` layout rendering (`fn render(frame: &mut Frame, app: &App)`) and headless UI tests with `TestBackend`.
+10. [`src/cli.rs`](./src/cli.rs), [`src/lib.rs`](./src/lib.rs), [`src/main.rs`](./src/main.rs) — `clap` derive CLI flags and the main event loop wiring everything together.
 
 Next steps for deeper study:
 - Architecture & OS telemetry trade-offs: [`docs/DESIGN.md`](./docs/DESIGN.md)

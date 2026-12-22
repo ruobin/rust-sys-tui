@@ -19,8 +19,8 @@ use ratatui::{
 
 use crate::{
     app::App,
-    format::{format_bytes, format_rate, format_uptime},
-    snapshot::{GpuDetectionKind, GpuInfo, ProcessMetrics},
+    format::{format_bytes, format_power, format_rate, format_uptime},
+    snapshot::{GpuDetectionKind, GpuInfo, PowerMetrics, ProcessMetrics},
 };
 
 /// Smallest terminal the dashboard lays out sensibly; anything smaller gets a resize hint.
@@ -47,6 +47,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let heights = BodyHeights::plan(
         area.height - HEADER_HEIGHT - FOOTER_HEIGHT,
         u16::try_from(longest_io_table).unwrap_or(u16::MAX),
+        snapshot.power.is_some(),
     );
 
     let root = Layout::default()
@@ -54,6 +55,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(HEADER_HEIGHT), // Host, OS, uptime, refresh interval
             Constraint::Length(heights.gauges), // CPU (left) + Memory & GPU (right)
+            Constraint::Length(heights.power), // Power (left) + Clock speed & thermal (right)
             Constraint::Length(heights.io),    // Network (left) + Disks & I/O (right)
             Constraint::Length(heights.processes), // Top CPU (left) + Top Memory (right)
             Constraint::Length(FOOTER_HEIGHT), // Keybindings
@@ -66,12 +68,18 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_cpu_panel(frame, gauge_cols[0], app);
     render_memory_and_gpu_panel(frame, gauge_cols[1], app);
 
-    let io_cols = split_in_half(root[2]);
+    if let Some(power) = &snapshot.power
+        && heights.power > 0
+    {
+        render_power_row(frame, root[2], app, power);
+    }
+
+    let io_cols = split_in_half(root[3]);
     render_network_panel(frame, io_cols[0], app);
     render_disk_panel(frame, io_cols[1], app);
 
     if heights.processes > 0 {
-        let process_cols = split_in_half(root[3]);
+        let process_cols = split_in_half(root[4]);
         let processes = &snapshot.processes;
         render_process_table(
             frame,
@@ -93,17 +101,21 @@ pub fn render(frame: &mut Frame, app: &App) {
         );
     }
 
-    render_footer(frame, root[4], app);
+    render_footer(frame, root[5], app);
 }
 
-/// Heights of the three stacked body rows (everything between the header and the footer).
+/// Heights of the stacked body rows (everything between the header and the footer).
 ///
 /// Worked out by hand rather than left to the layout solver so the result is predictable:
 /// the CPU/memory row and the I/O row always keep their minimum, and the process tables take
 /// whatever is left, disappearing entirely on terminals too short to show at least two rows.
+/// The power row exists only when there is a `powermetrics` reading to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BodyHeights {
     gauges: u16,
+    /// `0` hides the power row, [`Self::POWER_STRIP`] is a single unframed line, and
+    /// [`Self::POWER_PANEL`] a pair of bordered panels.
+    power: u16,
     io: u16,
     /// `0` hides the process tables.
     processes: u16,
@@ -118,9 +130,18 @@ impl BodyHeights {
     const IO_ROWS_MAX: u16 = 4;
     /// Border ×2, the table header, and two processes.
     const PROCESSES_MIN: u16 = 5;
+    const POWER_STRIP: u16 = 1;
+    /// Border ×2, the figures line, and one line of sparkline.
+    const POWER_PANEL: u16 = 4;
 
-    /// Splits `body` lines; `wanted_io_rows` is the longer of the interface and mount lists.
-    fn plan(body: u16, wanted_io_rows: u16) -> Self {
+    /// Splits `body` lines; `wanted_io_rows` is the longer of the interface and mount lists,
+    /// and `has_power` says whether there is a power reading to make room for.
+    fn plan(body: u16, wanted_io_rows: u16, has_power: bool) -> Self {
+        // The power row is sized first and the older rows share what remains, exactly as
+        // they would on a terminal that many lines shorter.
+        let power = Self::power_height(body, has_power);
+        let body = body - power;
+
         let wanted_io_rows = wanted_io_rows.clamp(1, Self::IO_ROWS_MAX);
         // Table rows the I/O panels can show while leaving `reserved` lines to the other rows.
         let io_height = |reserved: u16| {
@@ -135,6 +156,7 @@ impl BodyHeights {
             let io = io_height(Self::GAUGES_MIN);
             return Self {
                 gauges: body.saturating_sub(io),
+                power,
                 io,
                 processes: 0,
             };
@@ -146,8 +168,28 @@ impl BodyHeights {
             ((u32::from(rest) * 45 / 100) as u16).clamp(Self::GAUGES_MIN, Self::GAUGES_MAX);
         Self {
             gauges,
+            power,
             io,
             processes: rest - gauges,
+        }
+    }
+
+    /// Picks the power row's form for a body of `body` lines.
+    ///
+    /// The bordered panels appear only once every other row could still have its minimum
+    /// plus a full I/O table. Below that a one-line strip does the job, which is what keeps
+    /// the process tables on screen in an 80x24 terminal. On the very shortest terminal even
+    /// that line would squeeze the gauges, so the row is dropped.
+    fn power_height(body: u16, has_power: bool) -> u16 {
+        let gauges_and_io = Self::GAUGES_MIN + Self::IO_CHROME + 1;
+        let roomy = gauges_and_io + (Self::IO_ROWS_MAX - 1) + Self::PROCESSES_MIN;
+
+        if !has_power || body < gauges_and_io + Self::POWER_STRIP {
+            0
+        } else if body >= roomy + Self::POWER_PANEL {
+            Self::POWER_PANEL
+        } else {
+            Self::POWER_STRIP
         }
     }
 }
@@ -671,6 +713,238 @@ fn gpu_detail_line(gpu: &GpuInfo, with_source: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Renders the root-only `powermetrics` reading: a single line when `area` is one line tall,
+/// otherwise a power panel (left) beside a clock-speed and thermal panel (right).
+fn render_power_row(frame: &mut Frame, area: Rect, app: &App, power: &PowerMetrics) {
+    if area.height < BodyHeights::POWER_PANEL {
+        render_power_strip(frame, area, power);
+        return;
+    }
+
+    let cols = split_in_half(area);
+    render_power_panel(frame, cols[0], app, power);
+    render_clock_panel(frame, cols[1], power);
+}
+
+/// The whole reading on one line, shedding detail as the terminal narrows.
+fn render_power_strip(frame: &mut Frame, area: Rect, power: &PowerMetrics) {
+    let strip = |draws: Vec<Span<'static>>, clocks: Vec<Span<'static>>| {
+        let mut groups = vec![draws, clocks];
+        groups.extend(thermal_figure(power, "Thermal").map(|span| vec![span]));
+        strip_line(groups)
+    };
+
+    let line = first_fitting(
+        area.width,
+        [
+            strip(
+                power_figures(power, PowerDetail::Full),
+                clock_figures(power, ClockDetail::Full),
+            ),
+            strip(
+                power_figures(power, PowerDetail::CpuAndGpu),
+                clock_figures(power, ClockDetail::Frequencies),
+            ),
+            strip(
+                power_figures(power, PowerDetail::TotalOnly),
+                clock_figures(power, ClockDetail::Frequencies),
+            ),
+            strip(power_figures(power, PowerDetail::TotalOnly), Vec::new()),
+        ],
+    );
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_power_panel(frame: &mut Frame, area: Rect, app: &App, power: &PowerMetrics) {
+    let history = app.power_history.to_vec();
+    let peak_mw = history.iter().copied().max();
+    let block = panel(
+        area,
+        Color::LightRed,
+        " Power [powermetrics] ".to_string(),
+        peak_mw.map(|peak| format!(" peak {} ", format_power(peak as f32))),
+    );
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Chip total, then its CPU / GPU / ANE parts
+            Constraint::Min(0),    // Chip power sparkline
+        ])
+        .split(inner);
+
+    let figures = first_fitting(
+        rows[0].width,
+        [
+            spaced_line(power_figures(power, PowerDetail::Full)),
+            spaced_line(power_figures(power, PowerDetail::CpuAndGpu)),
+            spaced_line(power_figures(power, PowerDetail::TotalOnly)),
+        ],
+    );
+    frame.render_widget(Paragraph::new(figures), rows[0]);
+
+    if rows[1].height > 0 {
+        // No fixed `.max()`: a watt has no natural ceiling the way a percentage does, so the
+        // bars scale to the tallest reading in the window (the "peak" in the title).
+        let spark = Sparkline::default()
+            .data(&history)
+            .style(Style::default().fg(Color::LightRed));
+        frame.render_widget(spark, rows[1]);
+    }
+}
+
+fn render_clock_panel(frame: &mut Frame, area: Rect, power: &PowerMetrics) {
+    let block = panel(
+        area,
+        Color::LightRed,
+        " Clock Speed & Thermal ".to_string(),
+        None,
+    );
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let clocks = first_fitting(
+        inner.width,
+        [
+            spaced_line(clock_figures(power, ClockDetail::Full)),
+            spaced_line(clock_figures(power, ClockDetail::Frequencies)),
+            spaced_line(clock_figures(power, ClockDetail::CpuFrequencies)),
+        ],
+    );
+    let thermal = thermal_figure(power, "Thermal pressure")
+        .map(Line::from)
+        .unwrap_or_default();
+    frame.render_widget(Paragraph::new(vec![clocks, thermal]), inner);
+}
+
+/// How much of the power breakdown [`power_figures`] spells out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PowerDetail {
+    TotalOnly,
+    CpuAndGpu,
+    Full,
+}
+
+/// `Chip 4.71 W`, `CPU 4.10 W`, `GPU 612 mW`, `ANE 0 mW`: one span per reported figure.
+fn power_figures(power: &PowerMetrics, detail: PowerDetail) -> Vec<Span<'static>> {
+    let mut figures = Vec::new();
+    if let Some(total) = power.total_power_mw() {
+        figures.push(Span::styled(
+            format!("Chip {}", format_power(total)),
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let parts = [
+        ("CPU", power.cpu_power_mw, PowerDetail::CpuAndGpu),
+        ("GPU", power.gpu_power_mw, PowerDetail::CpuAndGpu),
+        ("ANE", power.ane_power_mw, PowerDetail::Full),
+    ];
+    for (label, milliwatts, shown_from) in parts {
+        if let Some(milliwatts) = milliwatts
+            && detail >= shown_from
+        {
+            figures.push(Span::raw(format!("{label} {}", format_power(milliwatts))));
+        }
+    }
+    figures
+}
+
+/// How much of the clock-speed readout [`clock_figures`] spells out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ClockDetail {
+    CpuFrequencies,
+    Frequencies,
+    Full,
+}
+
+/// `E 1162 MHz 37%`, `P 3204 MHz 9%`, `GPU 444 MHz 4%`: the average frequency of each CPU
+/// cluster and of the GPU, followed (at full detail) by how much of the time it was active.
+fn clock_figures(power: &PowerMetrics, detail: ClockDetail) -> Vec<Span<'static>> {
+    let figure = |label: &str, frequency_mhz: Option<f32>, active_pct: Option<f32>| {
+        let frequency_mhz = frequency_mhz?;
+        let mut text = format!("{label} {frequency_mhz:.0} MHz");
+        if let Some(pct) = active_pct
+            && detail == ClockDetail::Full
+        {
+            text.push_str(&format!(" {pct:.0}%"));
+        }
+        Some(Span::styled(text, Style::default().fg(Color::Cyan)))
+    };
+
+    let mut figures: Vec<Span> = power
+        .cpu_clusters
+        .iter()
+        .filter_map(|cluster| {
+            figure(
+                &cluster.name,
+                cluster.frequency_mhz,
+                cluster.active_residency_pct,
+            )
+        })
+        .collect();
+    if detail >= ClockDetail::Frequencies {
+        figures.extend(figure(
+            "GPU",
+            power.gpu_frequency_mhz,
+            power.gpu_active_residency_pct,
+        ));
+    }
+    figures
+}
+
+/// `<label>: Nominal`, colored by how hard macOS says it is throttling.
+fn thermal_figure(power: &PowerMetrics, label: &str) -> Option<Span<'static>> {
+    let level = power.thermal_pressure.as_deref()?;
+    let color = match level {
+        "Nominal" => Color::Green,
+        "Moderate" => Color::Yellow,
+        // Heavy, Trapping, Sleeping: the system is shedding performance to cool down.
+        _ => Color::Red,
+    };
+    Some(Span::styled(
+        format!("{label}: {level}"),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// Joins figures into one line, two spaces apart.
+fn spaced_line(figures: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = Vec::with_capacity(figures.len() * 2);
+    for figure in figures {
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(figure);
+    }
+    Line::from(spans)
+}
+
+/// Joins groups of figures into one indented line, with a dim bar between groups. Empty
+/// groups are skipped, so a reading without (say) frequencies leaves no doubled bar.
+fn strip_line(groups: Vec<Vec<Span<'static>>>) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        }
+        spans.extend(spaced_line(group).spans);
+    }
+    Line::from(spans)
+}
+
 fn render_network_panel(frame: &mut Frame, area: Rect, app: &App) {
     let net = &app.snapshot.network;
     let block = panel(
@@ -1122,37 +1396,131 @@ mod tests {
     fn body_heights_always_fill_the_body_and_respect_minimums() {
         for body in (MIN_HEIGHT - HEADER_HEIGHT - FOOTER_HEIGHT)..=120 {
             for wanted_io_rows in 0..=10 {
-                let h = BodyHeights::plan(body, wanted_io_rows);
-                assert_eq!(h.gauges + h.io + h.processes, body, "body {body}");
-                assert!(h.gauges >= BodyHeights::GAUGES_MIN, "body {body}");
-                assert!(h.io > BodyHeights::IO_CHROME, "body {body}");
-                assert!(
-                    h.processes == 0 || h.processes >= BodyHeights::PROCESSES_MIN,
-                    "body {body}"
-                );
+                for has_power in [false, true] {
+                    let h = BodyHeights::plan(body, wanted_io_rows, has_power);
+                    let case = format!("body {body}, power {has_power}");
+                    assert_eq!(h.gauges + h.power + h.io + h.processes, body, "{case}");
+                    assert!(h.gauges >= BodyHeights::GAUGES_MIN, "{case}");
+                    assert!(h.io > BodyHeights::IO_CHROME, "{case}");
+                    assert!(
+                        h.processes == 0 || h.processes >= BodyHeights::PROCESSES_MIN,
+                        "{case}"
+                    );
+                    assert!(has_power || h.power == 0, "{case}");
+                }
             }
         }
 
         // An 80x24 terminal (20 body lines) keeps all three rows.
         assert_eq!(
-            BodyHeights::plan(20, 8),
+            BodyHeights::plan(20, 8, false),
             BodyHeights {
                 gauges: 9,
+                power: 0,
                 io: 6,
                 processes: 5
             }
         );
         // The shortest supported terminal drops the process tables.
-        assert_eq!(BodyHeights::plan(14, 8).processes, 0);
+        assert_eq!(BodyHeights::plan(14, 8, false).processes, 0);
         // A tall terminal gives the extra lines to the process tables.
         assert_eq!(
-            BodyHeights::plan(56, 8),
+            BodyHeights::plan(56, 8, false),
             BodyHeights {
                 gauges: 16,
+                power: 0,
                 io: 8,
                 processes: 32
             }
         );
+    }
+
+    #[test]
+    fn power_row_is_a_strip_on_short_terminals_and_panels_on_tall_ones() {
+        // 80x24: one line of power, and the process tables survive.
+        assert_eq!(
+            BodyHeights::plan(20, 8, true),
+            BodyHeights {
+                gauges: 9,
+                power: BodyHeights::POWER_STRIP,
+                io: 5,
+                processes: 5
+            }
+        );
+        // From 30 terminal lines (26 of body) up there is room for the bordered panels.
+        assert_eq!(
+            BodyHeights::plan(25, 8, true).power,
+            BodyHeights::POWER_STRIP
+        );
+        assert_eq!(
+            BodyHeights::plan(26, 8, true).power,
+            BodyHeights::POWER_PANEL
+        );
+        // The shortest supported terminal has no line to spare.
+        assert_eq!(BodyHeights::plan(14, 8, true).power, 0);
+        assert_eq!(
+            BodyHeights::plan(15, 8, true).power,
+            BodyHeights::POWER_STRIP
+        );
+    }
+
+    fn power_app() -> App {
+        let mut snapshot = sample_snapshot(apple_gpu());
+        snapshot.power = Some(PowerMetrics::sample());
+        let mut app = App::new(snapshot.clone(), 1000);
+        // A second, hungrier reading so the history has a peak above the current draw.
+        let mut busy = snapshot.clone();
+        busy.power.as_mut().unwrap().combined_power_mw = Some(12_300.0);
+        app.apply_snapshot(busy);
+        app.apply_snapshot(snapshot);
+        app
+    }
+
+    #[test]
+    fn renders_power_panels_only_when_a_powermetrics_reading_exists() {
+        let unprivileged = App::new(sample_snapshot(apple_gpu()), 1000);
+        let screen = draw(&unprivileged, 120, 40);
+        assert!(!screen.contains("powermetrics"));
+        assert!(!screen.contains("Thermal"));
+
+        let screen = draw(&power_app(), 120, 40);
+        assert!(screen.contains("Power [powermetrics]"));
+        assert!(screen.contains("peak 12.30 W"));
+        assert!(screen.contains("Chip 4.71 W  CPU 4.10 W  GPU 612 mW  ANE 0 mW"));
+        assert!(screen.contains("Clock Speed & Thermal"));
+        assert!(screen.contains("E 1162 MHz 37%  P 3204 MHz 9%  GPU 444 MHz 4%"));
+        assert!(screen.contains("Thermal pressure: Nominal"));
+        // The rows around it are all still there.
+        assert!(screen.contains("Global CPU: 37.5%"));
+        assert!(screen.contains("Network Traffic"));
+        assert!(screen.contains("Top Memory"));
+    }
+
+    #[test]
+    fn power_strip_sheds_detail_to_fit_narrow_terminals() {
+        // 80x24 gets the one-line strip: no panel title, and only what fits in 80 columns.
+        let screen = draw(&power_app(), 80, 24);
+        assert!(!screen.contains("Power [powermetrics]"));
+        assert!(
+            screen
+                .contains(" Chip 4.71 W │ E 1162 MHz  P 3204 MHz  GPU 444 MHz │ Thermal: Nominal")
+        );
+        assert!(screen.contains("postgres"));
+
+        // The same height but wider shows the full breakdown on that one line.
+        let screen = draw(&power_app(), 130, 24);
+        assert!(screen.contains(
+            " Chip 4.71 W  CPU 4.10 W  GPU 612 mW  ANE 0 mW │ E 1162 MHz 37%  P 3204 MHz 9%  GPU 444 MHz 4% │ Thermal: Nominal"
+        ));
+
+        // A reading with only a thermal verdict leaves no stray separators.
+        let mut app = power_app();
+        app.snapshot.power = Some(PowerMetrics {
+            thermal_pressure: Some("Heavy".into()),
+            ..PowerMetrics::default()
+        });
+        let screen = draw(&app, 80, 24);
+        assert!(screen.lines().any(|line| line.trim() == "Thermal: Heavy"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::history::RingHistory;
 use crate::snapshot::SystemSnapshot;
 
-/// Default number of historical samples kept for the CPU, RAM, and GPU sparklines.
+/// Default number of historical samples kept for the CPU, RAM, GPU, and power sparklines.
 pub const HISTORY_CAPACITY: usize = 60;
 pub const MIN_INTERVAL_MS: u64 = 250;
 pub const MAX_INTERVAL_MS: u64 = 10_000;
@@ -39,6 +39,8 @@ pub struct App {
     pub mem_history: RingHistory,
     /// Stays empty on hosts whose GPU reports no live load.
     pub gpu_history: RingHistory,
+    /// Chip power draw in milliwatts; stays empty without a `powermetrics` reading.
+    pub power_history: RingHistory,
     pub interval_ms: u64,
     /// While `true` the event loop skips timed refreshes, so the screen holds still for reading.
     pub paused: bool,
@@ -53,11 +55,15 @@ impl App {
         let mut cpu_history = RingHistory::new(HISTORY_CAPACITY);
         let mut mem_history = RingHistory::new(HISTORY_CAPACITY);
         let mut gpu_history = RingHistory::new(HISTORY_CAPACITY);
+        let mut power_history = RingHistory::new(HISTORY_CAPACITY);
 
         cpu_history.push(percent_sample(initial_snapshot.cpu.global_usage_pct));
         mem_history.push(percent_sample(initial_snapshot.memory.ram_usage_pct));
         if let Some(gpu_pct) = initial_snapshot.gpu.utilization_pct {
             gpu_history.push(percent_sample(gpu_pct));
+        }
+        if let Some(power_mw) = total_power_mw(&initial_snapshot) {
+            power_history.push(power_mw);
         }
 
         Self {
@@ -65,6 +71,7 @@ impl App {
             cpu_history,
             mem_history,
             gpu_history,
+            power_history,
             interval_ms: clamped_interval,
             paused: false,
             should_quit: false,
@@ -80,6 +87,9 @@ impl App {
             .push(percent_sample(snapshot.memory.ram_usage_pct));
         if let Some(gpu_pct) = snapshot.gpu.utilization_pct {
             self.gpu_history.push(percent_sample(gpu_pct));
+        }
+        if let Some(power_mw) = total_power_mw(&snapshot) {
+            self.power_history.push(power_mw);
         }
         self.snapshot = snapshot;
         self.tick_count = self.tick_count.saturating_add(1);
@@ -136,9 +146,16 @@ fn percent_sample(pct: f32) -> u64 {
     pct.round().clamp(0.0, 100.0) as u64
 }
 
+/// The chip's power draw in whole milliwatts, when the snapshot carries a power reading.
+fn total_power_mw(snapshot: &SystemSnapshot) -> Option<u64> {
+    let power_mw = snapshot.power.as_ref()?.total_power_mw()?;
+    Some(power_mw.round().max(0.0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::PowerMetrics;
 
     fn dummy_snapshot(cpu_pct: f32, ram_pct: f32) -> SystemSnapshot {
         let mut snapshot = SystemSnapshot::sample();
@@ -205,5 +222,20 @@ mod tests {
         assert_eq!(app.mem_history.to_vec(), vec![25, 30]);
         assert_eq!(app.gpu_history.to_vec(), vec![42]);
         assert_eq!(app.tick_count, 2);
+    }
+
+    #[test]
+    fn power_history_records_milliwatts_only_while_powermetrics_reports() {
+        let mut app = App::new(dummy_snapshot(20.0, 25.0), 1000);
+        assert!(app.power_history.is_empty());
+
+        let mut with_power = dummy_snapshot(20.0, 25.0);
+        with_power.power = Some(PowerMetrics::sample());
+        app.apply_snapshot(with_power);
+        assert_eq!(app.power_history.to_vec(), vec![4712]);
+
+        // A tick without a reading (the tool stopped) leaves the history as it was.
+        app.apply_snapshot(dummy_snapshot(20.0, 25.0));
+        assert_eq!(app.power_history.to_vec(), vec![4712]);
     }
 }

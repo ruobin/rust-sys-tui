@@ -6,9 +6,10 @@
 //! 3. [`history`] — Fixed-capacity ring buffer wrapping `VecDeque<u64>` (`&self` vs `&mut self`).
 //! 4. [`gpu`] — Cross-platform subprocess probing (`nvidia-smi` + macOS `system_profiler` / `ioreg`) with timeouts.
 //! 5. [`collector`] — Stateful delta-rate collection (`Instant`, `/proc/diskstats`, `sysinfo`).
-//! 6. [`app`] — UI state + keyboard reducer (`App::handle_key`).
-//! 7. [`terminal`] — RAII terminal cleanup via `Drop` + panic hook (`try-with-resources` in Rust).
-//! 8. [`ui`] — Pure immediate-mode `ratatui` rendering + headless `TestBackend` UI tests.
+//! 6. [`power`] — A long-running child process read by a thread (`Arc<Mutex<_>>`, `Drop`); root-only `powermetrics`.
+//! 7. [`app`] — UI state + keyboard reducer (`App::handle_key`).
+//! 8. [`terminal`] — RAII terminal cleanup via `Drop` + panic hook (`try-with-resources` in Rust).
+//! 9. [`ui`] — Pure immediate-mode `ratatui` rendering + headless `TestBackend` UI tests.
 
 pub mod app;
 pub mod cli;
@@ -16,6 +17,7 @@ pub mod collector;
 pub mod format;
 pub mod gpu;
 pub mod history;
+pub mod power;
 pub mod snapshot;
 pub mod terminal;
 pub mod ui;
@@ -58,9 +60,10 @@ pub fn run(cli: Cli) -> Result<()> {
 /// Runs the interactive full-screen Ratatui event loop until the user quits (`q` / `Esc` / `Ctrl+C`).
 pub fn run_interactive_tui(initial_interval_ms: u64) -> Result<()> {
     // Capture a quick 200ms warmup sample before entering the alternate screen so the very first
-    // frame already displays real CPU % and network/disk throughput instead of 0.0%.
+    // frame already displays real CPU % and network/disk throughput instead of 0.0%. (Under
+    // `sudo` on macOS the warmup also waits about a second for the first power reading.)
     let mut collector = Collector::new()?;
-    std::thread::sleep(Duration::from_millis(200));
+    collector.warm_up(Duration::from_millis(200));
     let initial_snapshot = collector.collect();
 
     let mut app = App::new(initial_snapshot, initial_interval_ms);

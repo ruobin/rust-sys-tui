@@ -3,7 +3,7 @@
 //! Every function in this module is pure (`input -> String`), with zero OS dependencies,
 //! which makes them fast and reliable to unit-test.
 
-use crate::snapshot::{GpuDetectionKind, ProcessMetrics, SystemSnapshot};
+use crate::snapshot::{GpuDetectionKind, PowerMetrics, ProcessMetrics, SystemSnapshot};
 
 /// How many processes per ranking the `--once` text report lists.
 const PLAIN_TOP_PROCESSES: usize = 5;
@@ -60,6 +60,18 @@ pub fn format_uptime(total_secs: u64) -> String {
         format!("{days}d {hours:02}h {mins:02}m")
     } else {
         format!("{hours:02}h {mins:02}m {secs:02}s")
+    }
+}
+
+/// Formats a power draw given in milliwatts: `612 mW` below one watt, `4.71 W` from there up.
+pub fn format_power(milliwatts: f32) -> String {
+    if !milliwatts.is_finite() || milliwatts < 0.0 {
+        return "0 mW".to_string();
+    }
+    if milliwatts.round() < 1000.0 {
+        format!("{milliwatts:.0} mW")
+    } else {
+        format!("{:.2} W", milliwatts / 1000.0)
     }
 }
 
@@ -192,6 +204,10 @@ pub fn render_plain_snapshot(snap: &SystemSnapshot) -> String {
         }
     }
 
+    if let Some(power) = &snap.power {
+        push_power_report(&mut out, power);
+    }
+
     // Network summary
     out.push_str(&format!(
         "Network   : RX {} (total {})   |   TX {} (total {})\n",
@@ -246,6 +262,61 @@ pub fn render_plain_snapshot(snap: &SystemSnapshot) -> String {
     push_process_ranking(&mut out, "by memory", &snap.processes.top_by_memory);
 
     out
+}
+
+/// Appends the `Power` / `Clock` / `Thermal` lines for a `powermetrics` reading, leaving out
+/// any line the reading has no figures for.
+fn push_power_report(out: &mut String, power: &PowerMetrics) {
+    let mut draws = Vec::new();
+    if let Some(total) = power.total_power_mw() {
+        draws.push(format!("{} chip total", format_power(total)));
+    }
+    for (label, milliwatts) in [
+        ("CPU", power.cpu_power_mw),
+        ("GPU", power.gpu_power_mw),
+        ("ANE", power.ane_power_mw),
+    ] {
+        if let Some(milliwatts) = milliwatts {
+            draws.push(format!("{label} {}", format_power(milliwatts)));
+        }
+    }
+    if !draws.is_empty() {
+        out.push_str(&format!(
+            "Power     : {}   [source: powermetrics]\n",
+            draws.join("   |   ")
+        ));
+    }
+
+    let clock = |label: &str, frequency_mhz: Option<f32>, active_pct: Option<f32>| {
+        let frequency_mhz = frequency_mhz?;
+        let active = active_pct
+            .map(|pct| format!(" ({pct:.0}% active)"))
+            .unwrap_or_default();
+        Some(format!("{label} {frequency_mhz:.0} MHz{active}"))
+    };
+    let mut clocks: Vec<String> = power
+        .cpu_clusters
+        .iter()
+        .filter_map(|cluster| {
+            clock(
+                &format!("{}-cores", cluster.name),
+                cluster.frequency_mhz,
+                cluster.active_residency_pct,
+            )
+        })
+        .collect();
+    clocks.extend(clock(
+        "GPU",
+        power.gpu_frequency_mhz,
+        power.gpu_active_residency_pct,
+    ));
+    if !clocks.is_empty() {
+        out.push_str(&format!("Clock     : {}\n", clocks.join("   |   ")));
+    }
+
+    if let Some(level) = &power.thermal_pressure {
+        out.push_str(&format!("Thermal   : {level} pressure\n"));
+    }
 }
 
 /// Appends one `Top <label>:` block listing the first [`PLAIN_TOP_PROCESSES`] of `ranking`.
@@ -331,6 +402,43 @@ mod tests {
         assert!(render_plain_snapshot(&restricted).contains(
             "Processes : 143 running (40 owned by other users: usage not readable without sudo)"
         ));
+    }
+
+    #[test]
+    fn formats_power_in_milliwatts_then_watts() {
+        assert_eq!(format_power(0.0), "0 mW");
+        assert_eq!(format_power(612.4), "612 mW");
+        assert_eq!(format_power(999.7), "1.00 W");
+        assert_eq!(format_power(4712.0), "4.71 W");
+        assert_eq!(format_power(f32::NAN), "0 mW");
+    }
+
+    #[test]
+    fn plain_snapshot_reports_power_only_when_powermetrics_ran() {
+        let unprivileged = render_plain_snapshot(&SystemSnapshot::sample());
+        assert!(!unprivileged.contains("Power     :"));
+        assert!(!unprivileged.contains("Thermal   :"));
+
+        let mut as_root = SystemSnapshot::sample();
+        as_root.power = Some(PowerMetrics::sample());
+        let report = render_plain_snapshot(&as_root);
+        assert!(report.contains(
+            "Power     : 4.71 W chip total   |   CPU 4.10 W   |   GPU 612 mW   |   ANE 0 mW   [source: powermetrics]\n"
+        ));
+        assert!(report.contains(
+            "Clock     : E-cores 1162 MHz (37% active)   |   P-cores 3204 MHz (9% active)   |   GPU 444 MHz (4% active)\n"
+        ));
+        assert!(report.contains("Thermal   : Nominal pressure\n"));
+
+        // A reading with nothing but a thermal verdict prints just that line.
+        as_root.power = Some(PowerMetrics {
+            thermal_pressure: Some("Heavy".into()),
+            ..PowerMetrics::default()
+        });
+        let report = render_plain_snapshot(&as_root);
+        assert!(report.contains("Thermal   : Heavy pressure\n"));
+        assert!(!report.contains("Power     :"));
+        assert!(!report.contains("Clock     :"));
     }
 
     #[test]

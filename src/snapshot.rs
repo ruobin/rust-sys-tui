@@ -17,6 +17,8 @@ pub struct SystemSnapshot {
     pub network: NetworkMetrics,
     pub disks: DiskMetrics,
     pub processes: ProcessSummary,
+    /// `None` unless `systui` runs as root on macOS, where `powermetrics` can be read.
+    pub power: Option<PowerMetrics>,
 }
 
 /// Static and semi-static host metadata (uptime advances on every refresh).
@@ -171,6 +173,54 @@ pub struct ProcessMetrics {
     pub memory_bytes: u64,
 }
 
+/// Power draw, CPU/GPU clock speed, and thermal pressure, as estimated by macOS `powermetrics`.
+///
+/// Every field is optional because `powermetrics` prints different lines on different chips
+/// and macOS releases; a line it does not print simply leaves its field empty.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PowerMetrics {
+    pub cpu_power_mw: Option<f32>,
+    pub gpu_power_mw: Option<f32>,
+    /// Apple Neural Engine (the on-chip ML accelerator).
+    pub ane_power_mw: Option<f32>,
+    /// CPU + GPU + ANE as summed by `powermetrics`. This is the chip, not the whole machine:
+    /// the display, SSD, and radios are not included.
+    pub combined_power_mw: Option<f32>,
+    /// One entry per CPU cluster, in the order `powermetrics` lists them (efficiency first).
+    pub cpu_clusters: Vec<CpuClusterMetrics>,
+    pub gpu_frequency_mhz: Option<f32>,
+    /// Share of the sample the GPU spent powered up rather than idle.
+    pub gpu_active_residency_pct: Option<f32>,
+    /// macOS's own throttling verdict: `Nominal`, `Moderate`, `Heavy`, ...
+    pub thermal_pressure: Option<String>,
+}
+
+impl PowerMetrics {
+    /// The chip's total draw: the combined figure, or else the sum of whichever parts were
+    /// reported.
+    pub fn total_power_mw(&self) -> Option<f32> {
+        self.combined_power_mw.or_else(|| {
+            let parts = [self.cpu_power_mw, self.gpu_power_mw, self.ane_power_mw];
+            parts
+                .iter()
+                .any(Option::is_some)
+                .then(|| parts.iter().flatten().sum())
+        })
+    }
+}
+
+/// Clock speed and activity of one group of identical CPU cores (Apple Silicon runs its
+/// efficiency and performance cores at separate frequencies).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CpuClusterMetrics {
+    /// `E`, `P`, `P0`, ... as named by `powermetrics` (without its `-Cluster` suffix).
+    pub name: String,
+    /// Average frequency while the cluster was active.
+    pub frequency_mhz: Option<f32>,
+    /// Share of the sample the cluster spent powered up rather than idle.
+    pub active_residency_pct: Option<f32>,
+}
+
 /// Capacity metrics for a single mounted filesystem.
 #[derive(Debug, Clone, Serialize)]
 pub struct MountMetrics {
@@ -271,6 +321,31 @@ impl SystemSnapshot {
                     process(17, "sshd", 0.4, 12 * MIB),
                 ],
             },
+            power: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PowerMetrics {
+    /// A lightly loaded Apple Silicon reading, for tests of the root-only power display.
+    pub(crate) fn sample() -> Self {
+        let cluster =
+            |name: &str, frequency_mhz: f32, active_residency_pct: f32| CpuClusterMetrics {
+                name: name.to_string(),
+                frequency_mhz: Some(frequency_mhz),
+                active_residency_pct: Some(active_residency_pct),
+            };
+
+        Self {
+            cpu_power_mw: Some(4100.0),
+            gpu_power_mw: Some(612.0),
+            ane_power_mw: Some(0.0),
+            combined_power_mw: Some(4712.0),
+            cpu_clusters: vec![cluster("E", 1162.0, 37.2), cluster("P", 3204.0, 8.7)],
+            gpu_frequency_mhz: Some(444.0),
+            gpu_active_residency_pct: Some(3.5),
+            thermal_pressure: Some("Nominal".to_string()),
         }
     }
 }
