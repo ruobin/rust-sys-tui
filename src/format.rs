@@ -3,7 +3,10 @@
 //! Every function in this module is pure (`input -> String`), with zero OS dependencies,
 //! which makes them fast and reliable to unit-test.
 
-use crate::snapshot::{GpuDetectionKind, SystemSnapshot};
+use crate::snapshot::{GpuDetectionKind, ProcessMetrics, SystemSnapshot};
+
+/// How many processes per ranking the `--once` text report lists.
+const PLAIN_TOP_PROCESSES: usize = 5;
 
 const KB: f64 = 1024.0;
 const MB: f64 = KB * 1024.0;
@@ -116,6 +119,12 @@ pub fn render_plain_snapshot(snap: &SystemSnapshot) -> String {
         }
     }
     out.push('\n');
+    if let Some(load) = snap.cpu.load_average {
+        out.push_str(&format!(
+            "Load Avg  : {:.2} / {:.2} / {:.2} (1 / 5 / 15 min)\n",
+            load.one, load.five, load.fifteen
+        ));
+    }
 
     out.push_str(&format!(
         "Memory    : {} / {} ({:.1}%)   |   Swap: {} / {} ({:.1}%)\n",
@@ -221,7 +230,39 @@ pub fn render_plain_snapshot(snap: &SystemSnapshot) -> String {
         ));
     }
 
+    // Busiest processes
+    out.push_str(&format!(
+        "Processes : {} running",
+        snap.processes.total_count
+    ));
+    if snap.processes.unreadable_count > 0 {
+        out.push_str(&format!(
+            " ({} owned by other users: usage not readable without sudo)",
+            snap.processes.unreadable_count
+        ));
+    }
+    out.push('\n');
+    push_process_ranking(&mut out, "by CPU", &snap.processes.top_by_cpu);
+    push_process_ranking(&mut out, "by memory", &snap.processes.top_by_memory);
+
     out
+}
+
+/// Appends one `Top <label>:` block listing the first [`PLAIN_TOP_PROCESSES`] of `ranking`.
+fn push_process_ranking(out: &mut String, label: &str, ranking: &[ProcessMetrics]) {
+    if ranking.is_empty() {
+        return;
+    }
+    out.push_str(&format!("  Top {label}:\n"));
+    for process in ranking.iter().take(PLAIN_TOP_PROCESSES) {
+        out.push_str(&format!(
+            "            - {:>6.1}% CPU  {:>9}  pid {:<7} {}\n",
+            process.cpu_usage_pct,
+            format_bytes(process.memory_bytes),
+            process.pid,
+            process.name,
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +295,42 @@ mod tests {
         assert_eq!(format_uptime(65), "00h 01m 05s");
         assert_eq!(format_uptime(3_661), "01h 01m 01s");
         assert_eq!(format_uptime(90_061), "1d 01h 01m");
+    }
+
+    #[test]
+    fn plain_snapshot_reports_load_average_and_top_processes() {
+        let report = render_plain_snapshot(&SystemSnapshot::sample());
+
+        assert!(report.contains("Load Avg  : 1.52 / 1.10 / 0.87 (1 / 5 / 15 min)"));
+        assert!(report.contains("Processes : 143 running\n"));
+        assert!(report.contains("-  187.5% CPU   900.0 MB  pid 4242    rustc"));
+
+        // Each ranking leads with its own winner.
+        let by_cpu = report.find("Top by CPU:").expect("CPU ranking present");
+        let by_memory = report
+            .find("Top by memory:")
+            .expect("memory ranking present");
+        assert!(
+            report[by_cpu..by_memory]
+                .trim_end()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with("rustc")
+        );
+        assert!(
+            report[by_memory..]
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with("postgres")
+        );
+
+        let mut restricted = SystemSnapshot::sample();
+        restricted.processes.unreadable_count = 40;
+        assert!(render_plain_snapshot(&restricted).contains(
+            "Processes : 143 running (40 owned by other users: usage not readable without sudo)"
+        ));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::history::RingHistory;
 use crate::snapshot::SystemSnapshot;
 
-/// Default number of historical samples kept for CPU and RAM sparklines.
+/// Default number of historical samples kept for the CPU, RAM, and GPU sparklines.
 pub const HISTORY_CAPACITY: usize = 60;
 pub const MIN_INTERVAL_MS: u64 = 250;
 pub const MAX_INTERVAL_MS: u64 = 10_000;
@@ -25,6 +25,8 @@ pub enum AppAction {
     RefreshNow,
     /// Tick interval changed (`+` / `-`).
     IntervalChanged,
+    /// Automatic refreshing was paused or resumed (`p` / `Space`); see [`App::paused`].
+    PauseToggled,
     /// User asked to exit (`q`, `Esc`, or `Ctrl+C`).
     Quit,
 }
@@ -35,7 +37,11 @@ pub struct App {
     pub snapshot: SystemSnapshot,
     pub cpu_history: RingHistory,
     pub mem_history: RingHistory,
+    /// Stays empty on hosts whose GPU reports no live load.
+    pub gpu_history: RingHistory,
     pub interval_ms: u64,
+    /// While `true` the event loop skips timed refreshes, so the screen holds still for reading.
+    pub paused: bool,
     pub should_quit: bool,
     pub tick_count: u64,
 }
@@ -46,15 +52,21 @@ impl App {
         let clamped_interval = interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
         let mut cpu_history = RingHistory::new(HISTORY_CAPACITY);
         let mut mem_history = RingHistory::new(HISTORY_CAPACITY);
+        let mut gpu_history = RingHistory::new(HISTORY_CAPACITY);
 
-        cpu_history.push(initial_snapshot.cpu.global_usage_pct.round() as u64);
-        mem_history.push(initial_snapshot.memory.ram_usage_pct.round() as u64);
+        cpu_history.push(percent_sample(initial_snapshot.cpu.global_usage_pct));
+        mem_history.push(percent_sample(initial_snapshot.memory.ram_usage_pct));
+        if let Some(gpu_pct) = initial_snapshot.gpu.utilization_pct {
+            gpu_history.push(percent_sample(gpu_pct));
+        }
 
         Self {
             snapshot: initial_snapshot,
             cpu_history,
             mem_history,
+            gpu_history,
             interval_ms: clamped_interval,
+            paused: false,
             should_quit: false,
             tick_count: 1,
         }
@@ -63,9 +75,12 @@ impl App {
     /// Incorporates a newly collected hardware snapshot and appends to rolling sparklines.
     pub fn apply_snapshot(&mut self, snapshot: SystemSnapshot) {
         self.cpu_history
-            .push(snapshot.cpu.global_usage_pct.round().clamp(0.0, 100.0) as u64);
+            .push(percent_sample(snapshot.cpu.global_usage_pct));
         self.mem_history
-            .push(snapshot.memory.ram_usage_pct.round().clamp(0.0, 100.0) as u64);
+            .push(percent_sample(snapshot.memory.ram_usage_pct));
+        if let Some(gpu_pct) = snapshot.gpu.utilization_pct {
+            self.gpu_history.push(percent_sample(gpu_pct));
+        }
         self.snapshot = snapshot;
         self.tick_count = self.tick_count.saturating_add(1);
     }
@@ -91,6 +106,10 @@ impl App {
                 AppAction::Quit
             }
             KeyCode::Char('r') | KeyCode::Char('R') => AppAction::RefreshNow,
+            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                AppAction::PauseToggled
+            }
             // `+` or `=` speeds up polling (smaller interval_ms).
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.interval_ms = self
@@ -112,56 +131,24 @@ impl App {
     }
 }
 
+/// Rounds a `0.0..=100.0` percentage to the whole number a sparkline bar is drawn from.
+fn percent_sample(pct: f32) -> u64 {
+    pct.round().clamp(0.0, 100.0) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{
-        CpuMetrics, DiskMetrics, GpuInfo, HostSummary, MemoryMetrics, NetworkMetrics,
-    };
 
     fn dummy_snapshot(cpu_pct: f32, ram_pct: f32) -> SystemSnapshot {
-        SystemSnapshot {
-            host: HostSummary {
-                hostname: "test-host".into(),
-                os_name: "Linux".into(),
-                os_version: "24.04".into(),
-                kernel_version: "6.8.0".into(),
-                arch: "x86_64".into(),
-                uptime_secs: 3600,
-                cpu_model: "Test CPU".into(),
-                logical_cores: 4,
-                physical_cores: Some(4),
-            },
-            cpu: CpuMetrics {
-                global_usage_pct: cpu_pct,
-                per_core_usage_pct: vec![cpu_pct; 4],
-            },
-            memory: MemoryMetrics {
-                ram_used_bytes: 4 * 1024 * 1024 * 1024,
-                ram_total_bytes: 16 * 1024 * 1024 * 1024,
-                ram_usage_pct: ram_pct,
-                swap_used_bytes: 0,
-                swap_total_bytes: 0,
-                swap_usage_pct: 0.0,
-            },
-            gpu: GpuInfo::none_detected(),
-            sample_interval_ms: 1000,
-            network: NetworkMetrics {
-                total_rx_bytes_per_sec: 0.0,
-                total_tx_bytes_per_sec: 0.0,
-                total_rx_bytes: 0,
-                total_tx_bytes: 0,
-                interfaces: vec![],
-            },
-            disks: DiskMetrics {
-                read_bytes_per_sec: 0.0,
-                write_bytes_per_sec: 0.0,
-                total_read_bytes: 0,
-                total_write_bytes: 0,
-                io_source: "/proc/diskstats".into(),
-                mounts: vec![],
-            },
-        }
+        let mut snapshot = SystemSnapshot::sample();
+        snapshot.cpu.global_usage_pct = cpu_pct;
+        snapshot.memory.ram_usage_pct = ram_pct;
+        snapshot
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> AppAction {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     #[test]
@@ -170,22 +157,53 @@ mod tests {
         assert_eq!(app.interval_ms, 1000);
 
         // `+` speeds up refresh (1000ms -> 750ms)
-        let act = app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
-        assert_eq!(act, AppAction::IntervalChanged);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('+')),
+            AppAction::IntervalChanged
+        );
         assert_eq!(app.interval_ms, 750);
 
         // `-` slows down refresh (750ms -> 1000ms)
-        let act = app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
-        assert_eq!(act, AppAction::IntervalChanged);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('-')),
+            AppAction::IntervalChanged
+        );
         assert_eq!(app.interval_ms, 1000);
 
         // `r` requests immediate refresh
-        let act = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-        assert_eq!(act, AppAction::RefreshNow);
+        assert_eq!(press(&mut app, KeyCode::Char('r')), AppAction::RefreshNow);
 
         // `q` sets should_quit
-        let act = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert_eq!(act, AppAction::Quit);
+        assert_eq!(press(&mut app, KeyCode::Char('q')), AppAction::Quit);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn p_and_space_toggle_pause() {
+        let mut app = App::new(dummy_snapshot(20.0, 25.0), 1000);
+        assert!(!app.paused);
+
+        assert_eq!(press(&mut app, KeyCode::Char('p')), AppAction::PauseToggled);
+        assert!(app.paused);
+
+        assert_eq!(press(&mut app, KeyCode::Char(' ')), AppAction::PauseToggled);
+        assert!(!app.paused);
+    }
+
+    #[test]
+    fn histories_follow_snapshots_and_gpu_history_needs_live_load() {
+        let mut app = App::new(dummy_snapshot(20.0, 25.0), 1000);
+        assert_eq!(app.cpu_history.to_vec(), vec![20]);
+        // The sample host has no GPU, so there is nothing to chart.
+        assert!(app.gpu_history.is_empty());
+
+        let mut with_gpu = dummy_snapshot(60.0, 30.0);
+        with_gpu.gpu.utilization_pct = Some(41.6);
+        app.apply_snapshot(with_gpu);
+
+        assert_eq!(app.cpu_history.to_vec(), vec![20, 60]);
+        assert_eq!(app.mem_history.to_vec(), vec![25, 30]);
+        assert_eq!(app.gpu_history.to_vec(), vec![42]);
+        assert_eq!(app.tick_count, 2);
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! ### Suggested Reading Order for Learning Rust
 //! 1. [`snapshot`] — Plain data structs + `serde::Serialize` (like Java `record`s / TS interfaces).
-//! 2. [`format`] — Pure functions (`u64 -> String`) and inline `#[cfg(test)]` unit tests.
+//! 2. [`mod@format`] — Pure functions (`u64 -> String`) and inline `#[cfg(test)]` unit tests.
 //! 3. [`history`] — Fixed-capacity ring buffer wrapping `VecDeque<u64>` (`&self` vs `&mut self`).
 //! 4. [`gpu`] — Cross-platform subprocess probing (`nvidia-smi` + macOS `system_profiler` / `ioreg`) with timeouts.
 //! 5. [`collector`] — Stateful delta-rate collection (`Instant`, `/proc/diskstats`, `sysinfo`).
@@ -34,6 +34,8 @@ use crate::{
 };
 
 const ONCE_WARMUP: Duration = Duration::from_millis(250);
+/// How long to wait for a key while paused before redrawing anyway.
+const PAUSED_POLL: Duration = Duration::from_millis(500);
 
 /// Entrypoint dispatched by `src/main.rs`.
 pub fn run(cli: Cli) -> Result<()> {
@@ -74,7 +76,12 @@ pub fn run_interactive_tui(initial_interval_ms: u64) -> Result<()> {
             .draw(|frame| ui::render(frame, &app))
             .context("failed to draw TUI frame")?;
 
-        let timeout = next_tick.saturating_duration_since(Instant::now());
+        // While paused there is no tick to wait for; any key or terminal resize still wakes us.
+        let timeout = if app.paused {
+            PAUSED_POLL
+        } else {
+            next_tick.saturating_duration_since(Instant::now())
+        };
         if event::poll(timeout).context("failed to poll terminal input events")?
             && let Event::Key(key) = event::read().context("failed to read terminal event")?
         {
@@ -87,11 +94,13 @@ pub fn run_interactive_tui(initial_interval_ms: u64) -> Result<()> {
                 AppAction::IntervalChanged => {
                     next_tick = Instant::now() + Duration::from_millis(app.interval_ms);
                 }
+                // Resuming refreshes straight away instead of showing stale numbers for a tick.
+                AppAction::PauseToggled => next_tick = Instant::now(),
                 AppAction::None => {}
             }
         }
 
-        if Instant::now() >= next_tick {
+        if !app.paused && Instant::now() >= next_tick {
             app.apply_snapshot(collector.collect());
             next_tick = Instant::now() + Duration::from_millis(app.interval_ms);
         }

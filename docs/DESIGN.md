@@ -35,6 +35,7 @@ ASCII view of the interactive loop (`src/lib.rs`):
   |   2. crossterm::event::poll(time_until_next_tick)                 |
   |          |-- Key 'q' / Esc --> break (Drop restores terminal!)    |
   |          |-- Key '+' / '-' --> adjust app.interval_ms             |
+  |          |-- Key 'p' / Space --> toggle app.paused (ticks skipped)|
   |          |-- Key 'r' or tick expired:                             |
   |                 snap = collector.collect()   (&mut collector)     |
   |                 app.apply_snapshot(snap)     (&mut app)           |
@@ -73,7 +74,8 @@ A key design constraint is **zero root/`sudo` requirement** so `systui` is safe 
 
 | Subsystem | Linux VPS Strategy | macOS Strategy | Trade-Offs & Edge Cases Handled |
 | :--- | :--- | :--- | :--- |
-| **CPU & RAM/Swap** | `sysinfo::System` (`/proc/stat`, `/proc/meminfo`) | `sysinfo::System` (`host_processor_info`, `vm_statistics64`) | Cross-platform and fast (< 1ms per refresh). |
+| **CPU & RAM/Swap** | `sysinfo::System` (`/proc/stat`, `/proc/meminfo`) | `sysinfo::System` (`host_processor_info`, `vm_statistics64`) | Cross-platform and fast (< 1ms per refresh). Load average comes from `System::load_average()` (`/proc/loadavg`, `getloadavg`). |
+| **Top Processes** | `sysinfo` process table (`/proc/<pid>/stat`), threads excluded | `sysinfo` process table (`proc_pidinfo`) | Re-read at most ~once a second. macOS withholds other users' processes from unprivileged callers. See Deep Dive C. |
 | **Network RX/TX** | `sysinfo::Networks` (`/sys/class/net/*`) | `sysinfo::Networks` (`getifaddrs` `if_data`) | Excludes loopback (`lo`, `lo0`) and dormant 0-byte virtual interfaces (`anpi*`, `gif*`, idle `utun*`) so active NICs (`eth0`, `en0`, `en1`) stay at the top. |
 | **Disk Capacity** | `sysinfo::Disks` (`statvfs`) | `sysinfo::Disks` (`getfsstat`) | Skips Ubuntu `/snap/*` `squashfs` loop mounts and macOS `/System/Volumes/*` APFS helper mounts so `/` isn't duplicated 6–10 times. |
 | **Disk Read/Write B/s** | Primary: `/proc/diskstats` whole-disk sector deltas (`512 B/sector`) | Primary: `IOKit` `IOBlockStorageDriver` via `sysinfo::Disks::usage()` | See detailed section below on partition & APFS container deduplication. Falls back to per-process `disk_usage()` in restricted containers. |
@@ -99,9 +101,30 @@ Disk throughput has two classic cross-platform traps that `src/collector.rs` exp
 - `GpuProbe::detect()` runs `system_profiler SPDisplaysDataType -json` **once at startup** for the model (e.g., `Apple M4`), vendor (`Apple`), and core count (`10 GPU cores`), then probes `ioreg -r -d 1 -w 0 -c IOAccelerator`. If the driver reports utilization, the probe becomes `GpuProbe::MacOsLive` and re-runs only the ~15ms `ioreg` call each tick; otherwise it falls back to `GpuProbe::Cached` with a note that live load is unavailable.
 - Apple Silicon has no separate VRAM pool, so `vram_total_mb` stays `None` on macOS and the UI labels the figure "GPU mem in use". Temperature is not published there either.
 
+### Deep Dive C: The Process Table (Two Rankings, One Scan, and What macOS Hides)
+
+- **Two rankings in the snapshot, no "sort by" state.** `ProcessSummary` carries `top_by_cpu` and `top_by_memory` (20 entries each). The alternative, a single list plus a sort key chosen in the UI, would make the collector depend on UI state or force the snapshot to carry every process. Two short lists keep `SystemSnapshot` a plain value, let the dashboard show both views side by side, and give `--json` consumers both answers.
+- **CPU % is per core, like `top`.** A process keeping 2.5 cores busy reports `250.0`. It is a delta metric (CPU time used since the previous scan), so `Collector::new()` takes a baseline scan and `--once` relies on its 250ms warmup.
+- **The scan is throttled.** Walking ~800 processes is the collector's most expensive step. `Collector::sample_processes` re-reads the table only when the last reading is older than `PROCESS_REFRESH_INTERVAL` (900ms) and otherwise returns the cached ranking, so a 250ms tick costs no more than it did before the panel existed. A ranking that reshuffles four times a second would be unreadable anyway.
+- **Linux threads are excluded.** `sysinfo` can list every thread as a process-like entry. The kernel already rolls thread CPU time into the owning process, so `process_refresh_kind()` asks for `.without_tasks()` and the summary filters on `thread_kind().is_none()`.
+- **macOS hides other users' processes.** `proc_pidinfo(PROC_PIDTASKINFO)` only succeeds for processes owned by the calling user (or for root), and `sysinfo` reports zeroes for the rest. `ps` and Activity Monitor get around this with privileged helpers. Rather than present an incomplete ranking as complete, the collector counts processes with zero resident memory on macOS as `unreadable_count`, and the panel title says e.g. `203 need sudo to read`. On Linux `/proc/<pid>/stat` is world-readable, zero memory is a legitimate reading for kernel threads, and the count stays `0`.
+
 ---
 
-## 4. Terminal Safety Guarantees
+## 4. Adaptive Layout
+
+`ui::render` plans the screen by hand instead of handing a list of constraints to the layout solver, because "which panel shrinks first" should be a decision, not an emergent property:
+
+- **Rows** (`BodyHeights::plan`): the CPU / memory row keeps at least 9 lines and the network / disk row at least 5. The process tables take whatever is left, and are hidden entirely when fewer than two processes would fit. Extra height goes to the process tables once the gauges reach 16 lines.
+- **Columns**: each panel lists its content from most to least detailed and uses the first version that fits (`first_fitting`). Narrow tables drop cumulative totals and the filesystem type, the header drops the CPU model before the OS before the uptime, and per-core chips fall back to "hottest N of M" on many-core hosts.
+- **Secondary figures** (load average, cumulative network and disk totals) live in right-aligned panel titles, which cost no rows and simply disappear when the border is too short for both titles.
+- Below `70x18` the dashboard shows a resize hint instead of a layout too cramped to read.
+
+Each rule is covered by a `TestBackend` test at a specific size (`80x24`, `69x18`), plus an exhaustive check that the three row heights always add up to the available lines.
+
+---
+
+## 5. Terminal Safety Guarantees
 
 Full-screen terminal apps enable **raw mode** and the **alternate screen buffer**. If a program crashes without restoring them, your shell stops echoing typed characters and stops handling newline carriage returns.
 

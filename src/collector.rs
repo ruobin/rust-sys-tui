@@ -1,7 +1,7 @@
 //! Stateful hardware metrics collector wrapping `sysinfo`, `/proc/diskstats`, and [`GpuProbe`].
 //!
 //! ### Why is `Collector` a struct with `&mut self` instead of static functions?
-//! CPU %, Network RX/TX rates, and Disk Read/Write rates are all **delta metrics**:
+//! CPU % (global and per-process), Network RX/TX rates, and Disk Read/Write rates are all **delta metrics**:
 //! you cannot compute "bytes per second" or "% of CPU ticks spent busy" from a single
 //! instantaneous counter. `Collector` holds the previous OS counters and a monotonic
 //! [`std::time::Instant`] timestamp so every [`Collector::collect`] call computes accurate
@@ -22,11 +22,21 @@ use sysinfo::{
 use crate::format::calc_percentage;
 use crate::gpu::GpuProbe;
 use crate::snapshot::{
-    CpuMetrics, DiskMetrics, HostSummary, InterfaceMetrics, MemoryMetrics, MountMetrics,
-    NetworkMetrics, SystemSnapshot,
+    CpuMetrics, DiskMetrics, HostSummary, InterfaceMetrics, LoadAverage, MemoryMetrics,
+    MountMetrics, NetworkMetrics, ProcessMetrics, ProcessSummary, SystemSnapshot,
 };
 
 const SECTOR_BYTES: u64 = 512;
+
+/// How many processes each ranking in [`ProcessSummary`] keeps.
+pub const TOP_PROCESS_LIMIT: usize = 20;
+
+/// The process table is re-read at most about once a second, however fast the dashboard ticks.
+///
+/// Walking every process is the most expensive thing the collector does (hundreds of
+/// syscalls), and a ranking that reshuffles four times a second is unreadable anyway.
+/// Slightly under a second so that a 1000ms tick arriving a hair early still refreshes.
+const PROCESS_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
 
 /// Cached host attributes that do not change while the OS is running.
 #[derive(Debug, Clone)]
@@ -52,6 +62,8 @@ pub struct Collector {
     prev_proc_disk_io: Option<(u64, u64)>,
     /// Previous cumulative `(read_bytes, write_bytes)` from `sysinfo::Disks` (macOS IOKit / fallback).
     prev_sysinfo_disk_io: Option<(u64, u64)>,
+    /// When the process table was last read, and the ranking built from it.
+    last_process_sample: Option<(Instant, ProcessSummary)>,
 }
 
 impl Collector {
@@ -61,8 +73,10 @@ impl Collector {
             .with_cpu(CpuRefreshKind::everything())
             .with_memory(MemoryRefreshKind::everything());
 
-        let sys = System::new_with_specifics(refresh_kind)
+        let mut sys = System::new_with_specifics(refresh_kind)
             .context("failed to initialize sysinfo::System")?;
+        // Per-process CPU % is a delta too, so take the baseline reading now.
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::everything())
             .context("failed to initialize sysinfo::Disks")?;
         let networks = Networks::new_with_refreshed_list()
@@ -105,6 +119,7 @@ impl Collector {
             last_sample_at: Instant::now(),
             prev_proc_disk_io,
             prev_sysinfo_disk_io,
+            last_process_sample: None,
         })
     }
 
@@ -150,14 +165,23 @@ impl Collector {
             swap_usage_pct: calc_percentage(swap_used_bytes, swap_total_bytes),
         };
 
-        // 2. GPU (cached on macOS / headless VPS; fast-timeout live poll on NVIDIA hosts)
+        let load_average = System::load_average().ok().map(|load| LoadAverage {
+            one: load.one,
+            five: load.five,
+            fifteen: load.fifteen,
+        });
+
+        // 2. Processes (CPU % is measured since the previous refresh, like the global figure)
+        let processes = self.sample_processes(now);
+
+        // 3. GPU (static on headless VPS; fast-timeout live poll via `nvidia-smi` / `ioreg`)
         let gpu = self.gpu_probe.sample();
 
-        // 3. Network interfaces & aggregate external throughput
+        // 4. Network interfaces & aggregate external throughput
         self.networks.refresh(true);
         let network = self.build_network_metrics(elapsed_secs);
 
-        // 4. Mounted disks & Disk I/O throughput
+        // 5. Mounted disks & Disk I/O throughput
         self.disks
             .refresh_specifics(true, DiskRefreshKind::everything());
         let disks = self.build_disk_metrics(elapsed_secs);
@@ -179,12 +203,61 @@ impl Collector {
             cpu: CpuMetrics {
                 global_usage_pct,
                 per_core_usage_pct,
+                load_average,
             },
             memory,
             gpu,
             sample_interval_ms,
             network,
             disks,
+            processes,
+        }
+    }
+
+    /// Returns the process rankings, re-reading the process table only when the last reading
+    /// is older than [`PROCESS_REFRESH_INTERVAL`].
+    fn sample_processes(&mut self, now: Instant) -> ProcessSummary {
+        if let Some((sampled_at, summary)) = &self.last_process_sample
+            && now.saturating_duration_since(*sampled_at) < PROCESS_REFRESH_INTERVAL
+        {
+            return summary.clone();
+        }
+
+        self.sys
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
+        let summary = self.build_process_summary();
+        self.last_process_sample = Some((now, summary.clone()));
+        summary
+    }
+
+    fn build_process_summary(&self) -> ProcessSummary {
+        let all: Vec<ProcessMetrics> = self
+            .sys
+            .processes()
+            .values()
+            // Linux exposes threads as process-like entries; a thread's usage is already
+            // included in its owning process, so listing both would double-count.
+            .filter(|process| process.thread_kind().is_none())
+            .map(|process| ProcessMetrics {
+                pid: process.pid().as_u32(),
+                name: process.name().to_string_lossy().into_owned(),
+                cpu_usage_pct: process.cpu_usage().max(0.0),
+                memory_bytes: process.memory(),
+            })
+            .collect();
+
+        // macOS hands back zeroes for processes this user may not inspect. A live process
+        // always has some resident memory there, so zero memory means "withheld". (On Linux
+        // zero is a legitimate reading: kernel threads own no user memory.)
+        let unreadable_count = if cfg!(target_os = "macos") {
+            all.iter().filter(|p| p.memory_bytes == 0).count()
+        } else {
+            0
+        };
+
+        ProcessSummary {
+            unreadable_count,
+            ..rank_top_processes(all, TOP_PROCESS_LIMIT)
         }
     }
 
@@ -304,9 +377,8 @@ impl Collector {
 
         // 2. macOS IOKit `IOBlockStorageDriver` (via `sysinfo::Disks::usage()`) & cross-platform fallback.
         if let Some((curr_read, curr_write)) = sum_deduped_sysinfo_disk_totals(&self.disks) {
-            let (prev_read, prev_write) = self
-                .prev_sysinfo_disk_io
-                .unwrap_or((curr_read, curr_write));
+            let (prev_read, prev_write) =
+                self.prev_sysinfo_disk_io.unwrap_or((curr_read, curr_write));
             self.prev_sysinfo_disk_io = Some((curr_read, curr_write));
 
             let io_source = if cfg!(target_os = "macos") {
@@ -355,6 +427,48 @@ impl Collector {
     }
 }
 
+/// Which per-process fields to refresh each tick: just CPU and memory.
+///
+/// Command lines, environment, and open files are skipped (slow and unused), and so are
+/// Linux threads ("tasks"), whose CPU time the kernel already rolls up into the process.
+fn process_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::nothing()
+        .with_cpu()
+        .with_memory()
+        .without_tasks()
+}
+
+/// Ranks `all` by CPU and by memory, keeping the top `limit` of each.
+///
+/// Ties fall back to the other metric and then to the PID, so idle processes do not shuffle
+/// around between ticks.
+pub fn rank_top_processes(mut all: Vec<ProcessMetrics>, limit: usize) -> ProcessSummary {
+    let total_count = all.len();
+
+    all.sort_by(|a, b| {
+        b.cpu_usage_pct
+            .total_cmp(&a.cpu_usage_pct)
+            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    let top_by_cpu: Vec<ProcessMetrics> = all.iter().take(limit).cloned().collect();
+
+    all.sort_by(|a, b| {
+        b.memory_bytes
+            .cmp(&a.memory_bytes)
+            .then_with(|| b.cpu_usage_pct.total_cmp(&a.cpu_usage_pct))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    all.truncate(limit);
+
+    ProcessSummary {
+        total_count,
+        unreadable_count: 0,
+        top_by_cpu,
+        top_by_memory: all,
+    }
+}
+
 fn is_loopback_interface(name: &str) -> bool {
     name == "lo" || name == "lo0"
 }
@@ -367,7 +481,15 @@ pub fn should_skip_mount(mount_point: &str, fs_type: &str) -> bool {
     let fs_lower = fs_type.to_ascii_lowercase();
     if matches!(
         fs_lower.as_str(),
-        "devfs" | "autofs" | "proc" | "sysfs" | " squashfs" | "squashfs" | "tmpfs" | "devtmpfs" | "overlay"
+        "devfs"
+            | "autofs"
+            | "proc"
+            | "sysfs"
+            | " squashfs"
+            | "squashfs"
+            | "tmpfs"
+            | "devtmpfs"
+            | "overlay"
     ) {
         return true;
     }
@@ -582,6 +704,35 @@ mod tests {
 
         assert_eq!(read_bytes, 3000 * 512);
         assert_eq!(write_bytes, 7000 * 512);
+    }
+
+    #[test]
+    fn ranks_top_processes_by_cpu_and_by_memory() {
+        let process = |pid: u32, cpu_usage_pct: f32, memory_bytes: u64| ProcessMetrics {
+            pid,
+            name: format!("proc-{pid}"),
+            cpu_usage_pct,
+            memory_bytes,
+        };
+        let all = vec![
+            process(10, 5.0, 300),
+            process(20, 250.0, 100),
+            process(30, 0.0, 900),
+            process(40, 0.0, 900),
+            process(50, 5.0, 400),
+        ];
+
+        let summary = rank_top_processes(all, 3);
+        let pids = |list: &[ProcessMetrics]| list.iter().map(|p| p.pid).collect::<Vec<_>>();
+
+        assert_eq!(summary.total_count, 5);
+        // CPU ties (5.0%) are broken by the larger memory footprint.
+        assert_eq!(pids(&summary.top_by_cpu), vec![20, 50, 10]);
+        // Memory ties (900 bytes, both idle) are broken by the lower PID.
+        assert_eq!(pids(&summary.top_by_memory), vec![30, 40, 50]);
+
+        let empty = rank_top_processes(Vec::new(), 3);
+        assert_eq!(empty, ProcessSummary::default());
     }
 
     #[test]

@@ -43,7 +43,7 @@ If you remember only **one** Rust rule from this project, look at the method sig
    ```rust
    pub fn apply_snapshot(&mut self, snapshot: SystemSnapshot)
    ```
-   - Takes `&mut self` to push new points into `cpu_history` and `mem_history`.
+   - Takes `&mut self` to push new points into `cpu_history`, `mem_history`, and `gpu_history`.
    - Takes `snapshot: SystemSnapshot` **by value** (consuming ownership and storing `self.snapshot = snapshot` in O(1) pointer moves — zero heap cloning).
 
 3. **Rendering the TUI only reads state** (`src/ui.rs`):
@@ -178,45 +178,60 @@ Also notice `?` on both `Option<T>` and `Result<T, E>`:
 Most engineers assume terminal UIs can only be tested manually by eyeballing a terminal window. Open the bottom of [`src/ui.rs`](../src/ui.rs) (`mod tests`):
 
 ```rust
-let app = App::new(sample_snapshot(GpuInfo::none_detected()), 1000);
-let backend = TestBackend::new(120, 32);
-let mut terminal = Terminal::new(backend).expect("TestBackend terminal");
+/// Draws `app` into an in-memory terminal and returns the screen as lines of text.
+fn draw(app: &App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("TestBackend");
+    terminal.draw(|frame| render(frame, app)).expect("render succeeds");
+    // ...copy every cell of `terminal.backend().buffer()` into a String...
+}
 
-terminal.draw(|frame| render(frame, &app)).expect("render succeeds");
+let app = App::new(sample_snapshot(GpuInfo::none_detected()), 1000);
+let screen = draw(&app, 120, 32);
+assert!(screen.contains("Global CPU: 37.5%"));
 ```
 
 Why this works so cleanly:
 - `Terminal<B>` is generic over any type `B` implementing Ratatui's `Backend` trait (Rust's version of a Java `interface`, monomorphized at compile time for zero virtual-dispatch overhead).
 - In production (`src/terminal.rs`), `B` is `CrosstermBackend<Stdout>`.
-- In unit tests (`src/ui.rs`), `B` is `TestBackend` — an in-memory `120 x 32` 2D cell grid!
-- Our tests render Linux headless VPS, NVIDIA GPU, and Apple Silicon M4 snapshots into `TestBackend` in < 2 milliseconds during `cargo test`, verifying gauges, rates, and GPU fallback messages without touching a real TTY.
+- In unit tests (`src/ui.rs`), `B` is `TestBackend` — an in-memory 2D cell grid of whatever size the test asks for!
+- Our tests render Linux headless VPS, NVIDIA GPU, and Apple Silicon M4 snapshots into `TestBackend` in < 2 milliseconds during `cargo test`, verifying gauges, rates, process rankings, and GPU fallback messages without touching a real TTY.
+- Because the size is just a parameter, the same helper tests the *responsive* behaviour: one test draws at `80x24` and asserts that optional columns were dropped rather than clipped, another draws at `69x18` and expects the "Terminal too small" hint.
+- All test modules share one fixture, `SystemSnapshot::sample()` (`src/snapshot.rs`, compiled only under `#[cfg(test)]`), and tweak it with struct-update syntax: `SystemSnapshot { gpu, ..SystemSnapshot::sample() }`.
 
 ---
 
 ## 8. Three Small Exercises to Try Yourself
 
-Once you have read through `src/`, try these three self-contained exercises (15–25 minutes each) to practice writing Rust and interacting with the borrow checker:
+Once you have read through `src/`, try these three self-contained exercises (15–25 minutes each) to practice writing Rust and interacting with the borrow checker.
 
-### Exercise 1: Add a Pause / Resume Toggle (`p` / `Space`)
-- **Goal**: Pressing `p` or `Space` freezes metric updates so you can inspect a spike in the sparkline, and shows `[PAUSED]` in the header bar.
-- **Files to touch**:
-  1. `src/app.rs`: Add `pub paused: bool` to `App` (initialized to `false`). Match `KeyCode::Char('p') | KeyCode::Char(' ')` in `App::handle_key` to toggle `self.paused = !self.paused`.
-  2. `src/lib.rs`: In `run_interactive_tui`, only call `app.apply_snapshot(collector.collect())` on timer expiry when `!app.paused` (keep `r` working even while paused!).
-  3. `src/ui.rs`: In `render_header` and `render_footer`, display a yellow `PAUSED` badge when `app.paused` is `true`.
-- **Verify**: Add a unit test in `src/app.rs` and `src/ui.rs`, then run `cargo test`.
+Each one has a close relative already in the codebase that you can read as a worked example:
 
-### Exercise 2: Add System Load Average (`1m / 5m / 15m`) to the Header
-- **Goal**: Display Unix load averages (`Load: 2.15, 1.80, 1.42`) in the header bar and `--once` output.
+| To learn how to... | Read the existing feature | Start at |
+| :--- | :--- | :--- |
+| add UI state and a key binding | Pause / resume (`p` / `Space`) | `App::paused`, `AppAction::PauseToggled`, the `!app.paused` check in `run_interactive_tui` |
+| add a field to the snapshot and show it everywhere | Load average | `LoadAverage` in `src/snapshot.rs`, then follow it into `collector.rs`, `format.rs`, `ui.rs` |
+| collect, rank, and tabulate a list | Top processes | `rank_top_processes` in `src/collector.rs`, `render_process_table` in `src/ui.rs` |
+
+### Exercise 1: Add a Help Overlay (`?`)
+- **Goal**: Pressing `?` shows a centered box listing every key binding on top of the dashboard; pressing `?` or `Esc` closes it (so `Esc` must only quit when the overlay is closed).
 - **Files to touch**:
-  1. `src/snapshot.rs`: Add `pub load_avg: (f64, f64, f64)` to `HostSummary`.
-  2. `src/collector.rs`: Call `sysinfo::System::load_average()` inside `Collector::collect()` (it returns `Result<LoadAvg, Error>`, so map `Ok(l) => (l.one, l.five, l.fifteen)` and fallback to `(0.0, 0.0, 0.0)`).
-  3. `src/format.rs` & `src/ui.rs`: Render the 1/5/15-minute load averages in `render_plain_snapshot` and `render_header` (and update test helper structs — follow the compiler errors; Rust's struct exhaustiveness errors will guide you to every spot!).
+  1. `src/app.rs`: Add `pub show_help: bool` to `App`. In `App::handle_key`, toggle it on `KeyCode::Char('?')`, and make `KeyCode::Esc` close the overlay instead of quitting when it is open.
+  2. `src/ui.rs`: At the end of `render`, when `app.show_help` is set, compute a centered `Rect`, render `ratatui::widgets::Clear` into it (to erase the dashboard underneath), then a bordered `Paragraph`.
+- **Verify**: Add a unit test in `src/app.rs` (`Esc` closes before it quits) and one in `src/ui.rs` using the `draw` helper, then run `cargo test`.
+
+### Exercise 2: Add CPU Temperature
+- **Goal**: Show the hottest sensor reading (`Temp: 54°C`) in the CPU panel title and in `--once` output, and nothing at all on hosts without sensors (most VPS instances).
+- **Files to touch**:
+  1. `src/snapshot.rs`: Add `pub temperature_c: Option<f32>` to `CpuMetrics`.
+  2. `src/collector.rs`: Keep a `sysinfo::Components` in `Collector` (`Components::new_with_refreshed_list()` returns a `Result`; store `.ok()` so a host without sensors still starts). Each tick call `refresh(false)`, then fold `component.temperature()` (an `Option<f32>`) over all components with `f32::max`.
+  3. `src/format.rs` & `src/ui.rs`: Render it where the load average is rendered (and update `SystemSnapshot::sample()` — follow the compiler errors; Rust's struct exhaustiveness errors will guide you to every spot!).
 - **Verify**: `cargo test && cargo run -- --once`.
 
-### Exercise 3: Add a Top-5 CPU Processes Panel (Press `t` to Toggle)
-- **Goal**: Add an optional process view showing PID, Process Name, CPU %, and Memory MB for the 5 busiest processes.
+### Exercise 3: Add a Network Throughput Sparkline
+- **Goal**: Chart download speed over the last 60 ticks inside the Network panel, the way CPU and GPU load are charted.
 - **Files to touch**:
-  1. `src/snapshot.rs`: Create `pub struct ProcessEntry { pub pid: u32, pub name: String, pub cpu_pct: f32, pub memory_bytes: u64 }` and add `pub top_processes: Vec<ProcessEntry>` to `SystemSnapshot`.
-  2. `src/collector.rs`: Refresh processes with `ProcessRefreshKind::nothing().with_cpu().with_memory()`, collect into a `Vec`, sort descending by `cpu_pct` (`b.cpu_pct.total_cmp(&a.cpu_pct)`), and `.truncate(5)`.
-  3. `src/ui.rs`: Render a `ratatui::widgets::Table` when `app.show_processes` is toggled on with `t`.
+  1. `src/app.rs`: Add `pub rx_history: RingHistory` and push `snapshot.network.total_rx_bytes_per_sec as u64` in both `App::new` and `App::apply_snapshot`.
+  2. `src/ui.rs`: In `render_network_panel`, add a `Constraint::Length(2)` chunk and render a `Sparkline` into it. Leave out `.max(...)`: unlike a percentage, throughput has no fixed ceiling, and `Sparkline` scales to the largest sample by default.
+  3. `src/ui.rs`: The panel is now two lines taller, so raise `BodyHeights::IO_CHROME` to match and let the `body_heights_always_fill_the_body_and_respect_minimums` test tell you whether an 80x24 terminal still fits everything.
 - **Verify**: `cargo test && cargo run`.
+

@@ -9,9 +9,10 @@ Built both as a practical daily SSH/local dashboard and as **readable Rust study
 ## What It Monitors (No `sudo` Required)
 
 - **Host Summary**: hostname, OS + kernel version, CPU architecture, uptime, CPU model, physical/logical core counts.
-- **CPU**: global CPU % gauge, 60-sample rolling sparkline, and per-core load chips.
+- **CPU**: global CPU % gauge, 60-sample rolling sparkline, per-core load chips, and the 1 / 5 / 15-minute load average.
 - **Memory & Swap**: RAM used / total / %, Swap used / total / %, and rolling RAM sparkline.
 - **GPU (graceful across platforms)**:
+  - Wherever live load is available it is drawn as a gauge with its own rolling sparkline, like CPU and RAM.
   - **Linux GPU server (`nvidia-smi`)**: live GPU load %, VRAM used/total, and temperature (guarded by a 400ms subprocess timeout so a hung driver never freezes the UI).
   - **macOS (`system_profiler` + `ioreg`)**: caches GPU model, vendor, and GPU core count once at startup, then reads live GPU load % and in-use GPU memory from the `IOAccelerator` registry entry each tick (~15ms, no `sudo`).
   - **Headless Linux VPS**: cleanly displays `No dedicated GPU detected` with zero per-tick overhead.
@@ -19,6 +20,10 @@ Built both as a practical daily SSH/local dashboard and as **readable Rust study
 - **Disk Capacity & Live Disk I/O**:
   - Mounted filesystems (`Mount`, `FS`, `Used / Total`, `Use%`), automatically filtering noisy `/System/Volumes/*` APFS helper mounts on macOS and `/snap/*` squashfs loop mounts on Ubuntu VPS hosts.
   - Unprivileged live **Read B/s** and **Write B/s**: reads `/proc/diskstats` whole-disk sector deltas on Linux and `IOKit` (`IOBlockStorageDriver`) counters on macOS, with per-process disk I/O fallback for restricted containers.
+- **Top Processes**: two side-by-side tables, the busiest processes **by CPU** and **by memory** (PID, name, CPU % of one core, resident memory), re-read about once a second.
+  - **macOS caveat**: without `sudo`, macOS only reports usage for *your own* processes. System daemons such as `WindowServer` cannot rank, so the panel shows how many it could not read (e.g. `203 need sudo to read`). Linux has no such restriction.
+
+The layout adapts to the terminal: narrow windows drop secondary columns and header details instead of clipping them, short windows hide the process tables first, and anything under 70x18 gets a resize hint.
 
 ---
 
@@ -50,8 +55,8 @@ cargo test
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | *(none)* | — | Starts the interactive full-screen terminal dashboard |
-| `--once` | `false` | Samples baseline + 250ms delta, prints a plain-text report to stdout, and exits |
-| `--json` | `false` | Outputs the hardware snapshot as pretty-printed JSON (works with `--once`) |
+| `--once` | `false` | Samples baseline + 250ms delta, prints a plain-text report (including the top 5 processes by CPU and by memory) to stdout, and exits |
+| `--json` | `false` | Outputs the hardware snapshot as pretty-printed JSON, with the top 20 processes of each ranking (works with `--once`) |
 | `--interval-ms <MS>` | `1000` | Interactive refresh interval in milliseconds (clamped to `250..=10000`) |
 | `--help` / `--version` | — | Prints generated CLI help or package version |
 
@@ -62,7 +67,8 @@ cargo test
 | Key | Action |
 | :--- | :--- |
 | `q`, `Esc`, `Ctrl+C` | Quit cleanly and restore terminal state |
-| `r` | Refresh hardware metrics immediately |
+| `r` | Refresh hardware metrics immediately (works while paused) |
+| `p` or `Space` | Pause / resume automatic refreshing, to read a spike or a process list in peace |
 | `+` or `=` | Speed up refresh rate (`-250ms` interval, down to `250ms`) |
 | `-` or `_` | Slow down refresh rate (`+250ms` interval, up to `10000ms`) |
 

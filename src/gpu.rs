@@ -221,10 +221,7 @@ pub fn parse_nvidia_smi_csv(csv: &str) -> Option<GpuInfo> {
         .map(|vals| vals.into_iter().sum());
 
     // Peak temperature across GPUs.
-    let temperature_c = rows
-        .iter()
-        .filter_map(|r| r.temp)
-        .reduce(f32::max);
+    let temperature_c = rows.iter().filter_map(|r| r.temp).reduce(f32::max);
 
     Some(GpuInfo {
         kind: GpuDetectionKind::NvidiaSmi,
@@ -409,7 +406,12 @@ mod tests {
         assert_eq!(gpu.vendor.as_deref(), Some("Apple"));
         assert_eq!(gpu.cores, Some(10));
         assert!(gpu.utilization_pct.is_none());
-        assert!(gpu.note.as_deref().unwrap_or_default().contains("unavailable"));
+        assert!(
+            gpu.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unavailable")
+        );
     }
 
     #[test]
